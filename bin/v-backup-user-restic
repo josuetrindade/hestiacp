@@ -51,6 +51,20 @@ email=$(grep CONTACT "$HESTIA/data/users/$ROOT_USER/user.conf" | cut -f 2 -d \')
 
 source_conf $HESTIA/conf/restic.conf
 
+fail_backup() {
+	local err_code="$1"
+	local err_msg="$2"
+	local mail_msg="${3:-$err_msg}"
+	if [ -f "$HESTIA/data/queue/backup.pipe" ]; then
+		sed -i "/v-backup-user-restic $user /d" "$HESTIA/data/queue/backup.pipe"
+	fi
+	echo "$mail_msg" | $SENDMAIL -s "$subj" "$email" "yes"
+	if [ "$notify" = "yes" ]; then
+		"$BIN/v-add-user-notification" "$user" "Snapshot failed" "$mail_msg"
+	fi
+	check_result "$err_code" "$err_msg"
+}
+
 if [ ! -f "$USER_DATA/restic.conf" ]; then
 	password=$(generate_password '' '32')
 	(
@@ -58,51 +72,52 @@ if [ ! -f "$USER_DATA/restic.conf" ]; then
 		echo "$password" > "$USER_DATA/restic.conf"
 	)
 
-	restic --repo "${REPO%/}/$user" --password-file $USER_DATA/restic.conf init
-	if [ $? -ne 0 ]; then
-		check_result $E_CONNECT "Unable to create restic repo"
+	if ! restic --repo "${REPO%/}/$user" --password-file "$USER_DATA/restic.conf" init; then
+		rm -f "$USER_DATA/restic.conf"
+		fail_backup "$E_CONNECT" "Unable to create restic repo"
 	fi
 else
 	# Check if repo exists and is accessible with restic key
-	restic --no-lock --repo "${REPO%/}/$user" --password-file $USER_DATA/restic.conf --json snapshots > /dev/null
-	if [ $? -ne 0 ]; then
-		# Send an email
-		echo "Unable to open restic backup. It might not exists or key is incorrect" | $SENDMAIL -s "$subj" "$email" "yes"
-		check_result $E_CONNECT "Unable to access restic repo"
+	if ! restic --no-lock --repo "${REPO%/}/$user" --password-file "$USER_DATA/restic.conf" --json snapshots > /dev/null; then
+		fail_backup "$E_CONNECT" "Unable to access restic repo" "Unable to open restic backup. It might not exists or key is incorrect"
 	fi
 fi
 
 # create backup of the user.conf and database
 if ! "$BIN/v-backup-user-config" "$user"; then
-	echo "Unable to stage the configuration of $user for backup" | $SENDMAIL -s "$subj" "$email" "yes"
-	check_result "$E_BACKUP" "Unable to stage the configuration of $user for backup"
+	fail_backup "$E_BACKUP" "Unable to stage the configuration of $user for backup"
 fi
 export GOMAXPROCS=2
 export RESTIC_READ_CONCURRENCY=2
-ionice -c2 -n7 nice -n 19 restic --repo "${REPO%/}/$user" --limit-upload 10240 --read-concurrency 2 --password-file $USER_DATA/restic.conf backup /home/$user
-
-if [ $? -ne 0 ]; then
-	echo "Unable to create the backup" | $SENDMAIL -s "$subj" "$email" "yes"
-	check_result "$E_BACKUP" "Unable to backup user"
+if ! ionice -c2 -n7 nice -n 19 restic --repo "${REPO%/}/$user" --limit-upload 10240 --read-concurrency 2 --password-file "$USER_DATA/restic.conf" backup "/home/$user"; then
+	fail_backup "$E_BACKUP" "Unable to backup user" "Unable to create the backup"
 fi
 
+restic_prune=()
 if [[ -n "$SNAPSHOTS" && "$SNAPSHOTS" -ge 0 ]]; then
-	restic_prune="$restic_prune --keep-last $SNAPSHOTS"
+	restic_prune+=(--keep-last "$SNAPSHOTS")
 fi
 if [[ -n "$KEEP_DAILY" && "$KEEP_DAILY" -ge 0 ]]; then
-	restic_prune="$restic_prune --keep-daily $KEEP_DAILY"
+	restic_prune+=(--keep-daily "$KEEP_DAILY")
 fi
 if [[ -n "$KEEP_WEEKLY" && "$KEEP_WEEKLY" -ge 0 ]]; then
-	restic_prune="$restic_prune --keep-weekly $KEEP_WEEKLY"
+	restic_prune+=(--keep-weekly "$KEEP_WEEKLY")
 fi
 if [[ -n "$KEEP_MONTHLY" && "$KEEP_MONTHLY" -ge 0 ]]; then
-	restic_prune="$restic_prune --keep-monthly $KEEP_MONTHLY"
+	restic_prune+=(--keep-monthly "$KEEP_MONTHLY")
 fi
 if [[ -n "$KEEP_YEARLY" && "$KEEP_YEARLY" -ge 0 ]]; then
-	restic_prune="$restic_prune --keep-yearly $KEEP_YEARLY"
+	restic_prune+=(--keep-yearly "$KEEP_YEARLY")
 fi
 
-restic --repo "${REPO%/}/$user" --password-file $USER_DATA/restic.conf forget $restic_prune --prune
+prune_failed=0
+if [ "${#restic_prune[@]}" -gt 0 ]; then
+	if ! restic --repo "${REPO%/}/$user" --password-file "$USER_DATA/restic.conf" forget "${restic_prune[@]}" --prune; then
+		prune_failed=1
+		echo "Snapshot was created, but retention prune failed" | $SENDMAIL -s "$user → backup retention warning" "$email" "yes"
+		"$BIN/v-log-action" "system" "Warning" "Backup" "Snapshot created, but retention prune failed (User: $user)."
+	fi
+fi
 
 update_user_restic_snapshot_count "$user"
 
@@ -111,11 +126,17 @@ if [ -e "$BACKUP/$user.log" ] && [ "$notify" = "yes" ]; then
 	subj="$user → backup has been completed"
 	email=$(get_user_value '$CONTACT')
 	cat $BACKUP/$user.log | $SENDMAIL -s "$subj" "$email" "$notify"
-	$BIN/v-add-user-notification "$user" "Snapshot created successfully" "Snap shot of user successfully created"
+	if [ "$prune_failed" -ne 0 ]; then
+		"$BIN/v-add-user-notification" "$user" "Snapshot created with warning" "Snapshot of user created, but retention prune failed"
+	else
+		"$BIN/v-add-user-notification" "$user" "Snapshot created successfully" "Snapshot of user successfully created"
+	fi
 fi
 
 # Deleting task from queue
-sed -i "/v-backup-user-restic $user /d" $HESTIA/data/queue/backup.pipe
+if [ -f "$HESTIA/data/queue/backup.pipe" ]; then
+	sed -i "/v-backup-user-restic $user /d" "$HESTIA/data/queue/backup.pipe"
+fi
 
 # Logging
 $BIN/v-log-action "$user" "Info" "Backup" "Backup created."
